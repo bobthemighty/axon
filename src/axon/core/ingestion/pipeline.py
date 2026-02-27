@@ -20,12 +20,14 @@ Phases executed:
 
 from __future__ import annotations
 
+import json
 import logging
 import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from axon.config.ignore import load_gitignore
 from axon.core.graph.graph import KnowledgeGraph
@@ -45,6 +47,16 @@ from axon.core.ingestion.walker import FileEntry, walk_repo
 from axon.core.storage.base import StorageBackend
 
 logger = logging.getLogger(__name__)
+
+
+def _read_meta(repo_path: Path) -> dict[str, Any] | None:
+    """Read ``.axon/meta.json`` and return its contents, or ``None`` if missing/corrupt."""
+    meta_path = repo_path / ".axon" / "meta.json"
+    try:
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
 
 @dataclass
 class PipelineResult:

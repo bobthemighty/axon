@@ -162,6 +162,9 @@ class TestStorageBackend:
             def remove_relationships_by_type(self, rel_type):
                 pass
 
+            def get_inbound_cross_file_edges(self, file_path):
+                return []
+
             def rebuild_fts_indexes(self):
                 pass
 

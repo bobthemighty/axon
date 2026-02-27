@@ -674,3 +674,127 @@ class TestComputeChangedFiles:
             assert "src/utils.py" not in deleted
         finally:
             target.chmod(0o644)
+
+
+# ---------------------------------------------------------------------------
+# Incremental pipeline (Phase 0 in run_pipeline)
+# ---------------------------------------------------------------------------
+
+
+class TestIncrementalPipeline:
+    """run_pipeline with full=False uses incremental mode when storage has data."""
+
+    def test_no_changes_returns_incremental(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """Second run with no changes → incremental=True, changed_files=0."""
+        run_pipeline(tmp_repo, storage, full=True, embeddings=False)
+
+        _, result = run_pipeline(tmp_repo, storage, full=False, embeddings=False)
+
+        assert result.incremental is True
+        assert result.changed_files == 0
+
+    def test_modified_file_is_reindexed(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """Modified file → changed_files >= 1 and content is updated."""
+        run_pipeline(tmp_repo, storage, full=True, embeddings=False)
+
+        (tmp_repo / "src" / "utils.py").write_text(
+            "def helper():\n    return 42\n",
+            encoding="utf-8",
+        )
+
+        _, result = run_pipeline(tmp_repo, storage, full=False, embeddings=False)
+
+        assert result.incremental is True
+        assert result.changed_files >= 1
+
+        node = storage.get_node("function:src/utils.py:helper")
+        assert node is not None
+        assert "42" in node.content
+
+    def test_deleted_file_removed_from_storage(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """Deleted file → removed from storage."""
+        run_pipeline(tmp_repo, storage, full=True, embeddings=False)
+        assert storage.get_node("file:src/utils.py:") is not None
+
+        (tmp_repo / "src" / "utils.py").unlink()
+
+        _, result = run_pipeline(tmp_repo, storage, full=False, embeddings=False)
+
+        assert result.incremental is True
+        assert storage.get_node("file:src/utils.py:") is None
+        assert storage.get_node("function:src/utils.py:helper") is None
+
+    def test_new_file_is_indexed(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """New file → indexed."""
+        run_pipeline(tmp_repo, storage, full=True, embeddings=False)
+
+        (tmp_repo / "src" / "new_mod.py").write_text(
+            "def brand_new():\n    pass\n",
+            encoding="utf-8",
+        )
+
+        _, result = run_pipeline(tmp_repo, storage, full=False, embeddings=False)
+
+        assert result.incremental is True
+        assert result.changed_files >= 1
+        assert storage.get_node("function:src/new_mod.py:brand_new") is not None
+
+    def test_full_true_always_non_incremental(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """full=True → always incremental=False."""
+        run_pipeline(tmp_repo, storage, full=True, embeddings=False)
+
+        _, result = run_pipeline(tmp_repo, storage, full=True, embeddings=False)
+
+        assert result.incremental is False
+
+    def test_cross_file_edges_survive_incremental(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """End-to-end: cross-file edges survive an incremental reindex."""
+        run_pipeline(tmp_repo, storage, full=True, embeddings=False)
+
+        # Verify the edge exists.
+        callers = storage.get_callers("function:src/auth.py:validate")
+        assert any(c.id == "function:src/main.py:main" for c in callers)
+
+        # Touch auth.py (no semantic change) to trigger reindex.
+        (tmp_repo / "src" / "auth.py").write_text(
+            "from .utils import helper\n"
+            "\n"
+            "def validate():\n"
+            "    helper()  # touched\n",
+            encoding="utf-8",
+        )
+
+        _, result = run_pipeline(tmp_repo, storage, full=False, embeddings=False)
+        assert result.incremental is True
+
+        # The cross-file edge must survive.
+        callers_after = storage.get_callers("function:src/auth.py:validate")
+        assert any(c.id == "function:src/main.py:main" for c in callers_after)
+
+    def test_result_files_reflects_total_repo(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """result.files should reflect total repo files, not just changed."""
+        run_pipeline(tmp_repo, storage, full=True, embeddings=False)
+
+        (tmp_repo / "src" / "utils.py").write_text(
+            "def helper():\n    return 99\n",
+            encoding="utf-8",
+        )
+
+        _, result = run_pipeline(tmp_repo, storage, full=False, embeddings=False)
+
+        # The fixture has 3 files; all should be counted.
+        assert result.files == 3

@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from axon.core.ingestion.pipeline import PipelineResult, _read_meta, reindex_files, run_pipeline
+from axon.core.ingestion.pipeline import (
+    PipelineResult,
+    _compute_changed_files,
+    _git_changed_files,
+    _read_meta,
+    reindex_files,
+    run_pipeline,
+)
 from axon.core.ingestion.walker import FileEntry
 from axon.core.storage.kuzu_backend import KuzuBackend
 
@@ -525,3 +533,144 @@ class TestReindexPreservesInboundEdges:
         callers = storage.get_callers("function:src/auth.py:validate")
         caller_ids = [c.id for c in callers]
         assert caller_ids.count("function:src/main.py:main") == 1
+
+# ---------------------------------------------------------------------------
+# _git_changed_files
+# ---------------------------------------------------------------------------
+
+
+class TestGitChangedFiles:
+    """_git_changed_files detects files changed between commits."""
+
+    def _init_git(self, repo_path: Path) -> str:
+        """Initialise a git repo, commit all files, return the SHA."""
+        import os
+
+        subprocess.run(["git", "init"], cwd=repo_path, capture_output=True, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo_path, capture_output=True, check=True)
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "test",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "test",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        }
+        subprocess.run(
+            ["git", "commit", "-m", "init"],
+            cwd=repo_path, capture_output=True, check=True, env=env,
+        )
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_path, capture_output=True, text=True, check=True,
+        )
+        return result.stdout.strip()
+
+    def test_detects_changed_files(self, tmp_repo: Path) -> None:
+        import os
+
+        sha1 = self._init_git(tmp_repo)
+
+        # Modify a file and commit.
+        (tmp_repo / "src" / "main.py").write_text("# changed\n", encoding="utf-8")
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "test",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "test",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        }
+        subprocess.run(["git", "add", "."], cwd=tmp_repo, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "change"],
+            cwd=tmp_repo, capture_output=True, env=env,
+        )
+
+        changed = _git_changed_files(tmp_repo, sha1)
+        assert changed is not None
+        assert "src/main.py" in changed
+
+    def test_empty_for_same_commit(self, tmp_repo: Path) -> None:
+        sha = self._init_git(tmp_repo)
+        changed = _git_changed_files(tmp_repo, sha)
+        assert changed is not None
+        assert len(changed) == 0
+
+    def test_returns_none_for_invalid_sha(self, tmp_repo: Path) -> None:
+        self._init_git(tmp_repo)
+        result = _git_changed_files(tmp_repo, "0000000000000000000000000000000000000000")
+        assert result is None
+
+
+# ---------------------------------------------------------------------------
+# _compute_changed_files
+# ---------------------------------------------------------------------------
+
+
+class TestComputeChangedFiles:
+    """_compute_changed_files detects added, modified, and deleted files."""
+
+    def test_detects_modified_file(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        run_pipeline(tmp_repo, storage, embeddings=False)
+
+        # Modify a file on disk.
+        (tmp_repo / "src" / "main.py").write_text("# changed\n", encoding="utf-8")
+
+        added, modified, deleted = _compute_changed_files(tmp_repo, storage)
+        assert "src/main.py" in modified
+
+    def test_detects_new_file(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        run_pipeline(tmp_repo, storage, embeddings=False)
+
+        # Add a new file.
+        (tmp_repo / "src" / "new_module.py").write_text(
+            "def new_func():\n    pass\n", encoding="utf-8"
+        )
+
+        added, modified, deleted = _compute_changed_files(tmp_repo, storage)
+        assert "src/new_module.py" in added
+
+    def test_detects_deleted_file(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        run_pipeline(tmp_repo, storage, embeddings=False)
+
+        # Delete a file.
+        (tmp_repo / "src" / "utils.py").unlink()
+
+        added, modified, deleted = _compute_changed_files(tmp_repo, storage)
+        assert "src/utils.py" in deleted
+
+    def test_returns_empty_when_nothing_changed(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        run_pipeline(tmp_repo, storage, embeddings=False)
+
+        added, modified, deleted = _compute_changed_files(tmp_repo, storage)
+        assert len(added) == 0
+        assert len(modified) == 0
+        assert len(deleted) == 0
+
+    def test_unreadable_file_treated_as_unchanged(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """Files that fail to read should not appear as deleted."""
+        import os
+
+        if os.getuid() == 0:
+            pytest.skip("Test requires non-root to restrict file permissions")
+
+        run_pipeline(tmp_repo, storage, embeddings=False)
+
+        # Make a file unreadable.
+        target = tmp_repo / "src" / "utils.py"
+        target.chmod(0o000)
+
+        try:
+            added, modified, deleted = _compute_changed_files(tmp_repo, storage)
+            assert "src/utils.py" not in deleted
+        finally:
+            target.chmod(0o644)

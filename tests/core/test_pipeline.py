@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from axon.core.ingestion.pipeline import PipelineResult, _read_meta, run_pipeline
+from axon.core.ingestion.pipeline import PipelineResult, _read_meta, reindex_files, run_pipeline
+from axon.core.ingestion.walker import FileEntry
 from axon.core.storage.kuzu_backend import KuzuBackend
 
 
@@ -416,3 +417,111 @@ class TestReadMeta:
         (axon_dir / "meta.json").write_text("{invalid", encoding="utf-8")
 
         assert _read_meta(tmp_path) is None
+
+
+# ---------------------------------------------------------------------------
+# Issue #12: reindex_files preserves inbound cross-file edges
+# ---------------------------------------------------------------------------
+
+
+class TestReindexPreservesInboundEdges:
+    """reindex_files must not destroy inbound edges from other files."""
+
+    def test_cross_file_call_survives_reindex(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """main.py CALLS validate in auth.py. Reindexing auth.py must keep the edge."""
+        run_pipeline(tmp_repo, storage, embeddings=False)
+
+        # Verify the cross-file CALLS edge exists (main -> validate).
+        callers = storage.get_callers("function:src/auth.py:validate")
+        caller_ids = {c.id for c in callers}
+        assert "function:src/main.py:main" in caller_ids
+
+        # Now reindex only auth.py (simulates a file edit).
+        entry = FileEntry(
+            path="src/auth.py",
+            content=(tmp_repo / "src" / "auth.py").read_text(),
+            language="python",
+        )
+        reindex_files([entry], tmp_repo, storage)
+
+        # The CALLS edge from main.py -> validate MUST survive.
+        callers_after = storage.get_callers("function:src/auth.py:validate")
+        caller_ids_after = {c.id for c in callers_after}
+        assert "function:src/main.py:main" in caller_ids_after
+
+    def test_stashed_edge_filtered_when_source_deleted(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """If the source symbol no longer exists, the stashed edge is not restored."""
+        run_pipeline(tmp_repo, storage, embeddings=False)
+
+        # Rewrite main.py to remove the main() function entirely.
+        (tmp_repo / "src" / "main.py").write_text(
+            "# empty\nX = 1\n",
+            encoding="utf-8",
+        )
+
+        # Reindex both files (main.py loses main(), auth.py unchanged).
+        entries = [
+            FileEntry(
+                path="src/main.py",
+                content=(tmp_repo / "src" / "main.py").read_text(),
+                language="python",
+            ),
+            FileEntry(
+                path="src/auth.py",
+                content=(tmp_repo / "src" / "auth.py").read_text(),
+                language="python",
+            ),
+        ]
+        reindex_files(entries, tmp_repo, storage)
+
+        # main() was deleted, so the old CALLS edge should NOT be restored.
+        callers = storage.get_callers("function:src/auth.py:validate")
+        caller_ids = {c.id for c in callers}
+        assert "function:src/main.py:main" not in caller_ids
+
+    def test_reindex_no_inbound_edges_works(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """Reindexing a file with no inbound cross-file edges works cleanly."""
+        run_pipeline(tmp_repo, storage, embeddings=False)
+
+        # utils.py has no cross-file inbound CALLS edges in this fixture.
+        entry = FileEntry(
+            path="src/utils.py",
+            content=(tmp_repo / "src" / "utils.py").read_text(),
+            language="python",
+        )
+        reindex_files([entry], tmp_repo, storage)
+
+        # helper should still exist.
+        assert storage.get_node("function:src/utils.py:helper") is not None
+
+    def test_no_duplicate_edges_when_both_files_dirty(
+        self, tmp_repo: Path, storage: KuzuBackend
+    ) -> None:
+        """Reindexing both files of a cross-file edge must not create duplicates."""
+        run_pipeline(tmp_repo, storage, embeddings=False)
+
+        # Reindex both main.py and auth.py together.
+        entries = [
+            FileEntry(
+                path="src/main.py",
+                content=(tmp_repo / "src" / "main.py").read_text(),
+                language="python",
+            ),
+            FileEntry(
+                path="src/auth.py",
+                content=(tmp_repo / "src" / "auth.py").read_text(),
+                language="python",
+            ),
+        ]
+        reindex_files(entries, tmp_repo, storage)
+
+        # The CALLS edge main -> validate should exist exactly once.
+        callers = storage.get_callers("function:src/auth.py:validate")
+        caller_ids = [c.id for c in callers]
+        assert caller_ids.count("function:src/main.py:main") == 1

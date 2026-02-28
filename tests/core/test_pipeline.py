@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
-from axon.core.ingestion.pipeline import PipelineResult, run_pipeline
+from axon.core.ingestion.pipeline import PipelineResult, _read_meta, run_pipeline
 from axon.core.storage.kuzu_backend import KuzuBackend
 
 
@@ -387,3 +388,31 @@ class TestRunPipelineEmbeddings:
         phase_names = {name for name, _ in calls}
         assert "Generating embeddings" not in phase_names
         assert result.embeddings == 0
+
+
+# ---------------------------------------------------------------------------
+# _read_meta
+# ---------------------------------------------------------------------------
+
+
+class TestReadMeta:
+    """_read_meta returns meta dict or None."""
+
+    def test_returns_none_when_no_meta(self, tmp_path: Path) -> None:
+        assert _read_meta(tmp_path) is None
+
+    def test_returns_dict_when_exists(self, tmp_path: Path) -> None:
+        axon_dir = tmp_path / ".axon"
+        axon_dir.mkdir()
+        meta = {"version": "0.1.0", "last_indexed_commit": "abc123"}
+        (axon_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+        result = _read_meta(tmp_path)
+        assert result == meta
+
+    def test_returns_none_for_corrupt_json(self, tmp_path: Path) -> None:
+        axon_dir = tmp_path / ".axon"
+        axon_dir.mkdir()
+        (axon_dir / "meta.json").write_text("{invalid", encoding="utf-8")
+
+        assert _read_meta(tmp_path) is None

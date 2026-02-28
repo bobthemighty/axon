@@ -166,6 +166,14 @@ class StorageBackend(Protocol):
         """Delete all relationships of a specific type."""
         ...
 
+    def get_inbound_cross_file_edges(self, file_path: str) -> list[GraphRelationship]:
+        """Return relationships from other files that target nodes in *file_path*.
+
+        Only returns edges where ``source.file_path != file_path`` and
+        ``target.file_path == file_path``.
+        """
+        ...
+
     def rebuild_fts_indexes(self) -> None:
         """Drop and recreate all FTS indexes after bulk data changes."""
         ...

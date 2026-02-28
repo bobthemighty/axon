@@ -31,9 +31,9 @@ from pathlib import Path
 from typing import Any
 
 from axon.config.ignore import load_gitignore
+from axon.core.embeddings.embedder import embed_graph
 from axon.core.graph.graph import KnowledgeGraph
 from axon.core.graph.model import GraphRelationship, NodeLabel, RelType
-from axon.core.embeddings.embedder import embed_graph
 from axon.core.ingestion.calls import process_calls
 from axon.core.ingestion.community import process_communities
 from axon.core.ingestion.coupling import process_coupling
@@ -247,6 +247,15 @@ def _run_incremental_global_phases(
     logger.info("Incremental global phases complete.")
 
 
+def _populate_counts_from_graph(result: PipelineResult, graph: KnowledgeGraph) -> None:
+    """Fill result counts by inspecting the graph (used by incremental paths)."""
+    result.symbols = sum(1 for n in graph.iter_nodes() if n.label in _SYMBOL_LABELS)
+    result.relationships = graph.relationship_count
+    result.clusters = len(list(graph.get_nodes_by_label(NodeLabel.COMMUNITY)))
+    result.processes = len(list(graph.get_nodes_by_label(NodeLabel.PROCESS)))
+    result.dead_code = sum(1 for n in graph.iter_nodes() if n.is_dead)
+
+
 def run_pipeline(
     repo_path: Path,
     storage: StorageBackend | None = None,
@@ -282,12 +291,78 @@ def run_pipeline(
     tuple[KnowledgeGraph, PipelineResult]
         The populated graph and a summary dataclass with counts and timings.
     """
+    from axon.core.ingestion.walker import read_file
+
     start = time.monotonic()
     result = PipelineResult()
 
     def report(phase: str, pct: float) -> None:
         if progress_callback is not None:
             progress_callback(phase, pct)
+
+    # --- Phase 0: Incremental diff ---
+    # When storage has existing data and full=False, try an incremental run.
+    if not full and storage is not None:
+        indexed = storage.get_indexed_files()
+        if indexed:
+            meta = _read_meta(repo_path)
+            last_commit = meta.get("last_indexed_commit") if meta else None
+
+            report("Computing diff", 0.0)
+            added, modified, deleted = _compute_changed_files(
+                repo_path, storage, last_commit,
+            )
+            report("Computing diff", 1.0)
+
+            total_changed = len(added) + len(modified) + len(deleted)
+
+            if total_changed == 0:
+                # Nothing changed — early return with counts from storage.
+                graph = storage.load_graph()
+                result.incremental = True
+                result.changed_files = 0
+                result.files = len(indexed)
+                _populate_counts_from_graph(result, graph)
+                result.duration_seconds = time.monotonic() - start
+                return graph, result
+
+            # Delete removed files from storage.
+            for fp in deleted:
+                storage.remove_nodes_by_file(fp)
+
+            # Read and reindex added + modified files.
+            dirty_paths = added | modified
+            file_entries: list[FileEntry] = []
+            for fp in sorted(dirty_paths):
+                abs_path = repo_path.resolve() / fp
+                entry = read_file(repo_path.resolve(), abs_path)
+                if entry is not None:
+                    file_entries.append(entry)
+
+            if file_entries:
+                report("Reindexing files", 0.0)
+                reindex_files(file_entries, repo_path, storage)
+                report("Reindexing files", 1.0)
+
+            # Run incremental global phases.
+            report("Global phases", 0.0)
+            _run_incremental_global_phases(
+                storage, repo_path, dirty_paths | deleted,
+            )
+            report("Global phases", 1.0)
+
+            # Load graph from storage to populate counts.
+            graph = storage.load_graph()
+            total_files = len(indexed) - len(deleted) + len(added)
+
+            result.incremental = True
+            result.changed_files = total_changed
+            result.files = total_files
+            _populate_counts_from_graph(result, graph)
+            result.duration_seconds = time.monotonic() - start
+            return graph, result
+
+    # --- Full pipeline (phases 1-11) ---
 
     report("Walking files", 0.0)
     gitignore = load_gitignore(repo_path)

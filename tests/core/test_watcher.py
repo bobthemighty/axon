@@ -7,21 +7,16 @@ from pathlib import Path
 
 import pytest
 
+from axon.core.graph.model import NodeLabel
 from axon.core.ingestion.pipeline import (
     _compute_dirty_node_ids,
-    _get_head_sha,
     _run_incremental_global_phases,
-    reindex_files,
+    get_head_sha,
     run_pipeline,
 )
-from axon.core.ingestion.watcher import (
-    _reindex_files,
-    QUIET_PERIOD,
-)
-from axon.core.graph.model import NodeLabel
-from axon.core.ingestion.walker import FileEntry, read_file
+from axon.core.ingestion.walker import read_file
+from axon.core.ingestion.watcher import _reindex_files
 from axon.core.storage.kuzu_backend import KuzuBackend
-
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -60,12 +55,12 @@ def storage(tmp_path: Path) -> KuzuBackend:
 
 
 # ---------------------------------------------------------------------------
-# Tests: _read_file_entry
+# Tests: read_file
 # ---------------------------------------------------------------------------
 
 
 class TestReadFileEntry:
-    """_read_file_entry reads a file and returns a FileEntry."""
+    """read_file reads a file and returns a FileEntry."""
 
     def test_reads_python_file(self, tmp_repo: Path) -> None:
         entry = read_file(tmp_repo, tmp_repo / "src" / "app.py")
@@ -98,96 +93,6 @@ class TestReadFileEntry:
 
 
 # ---------------------------------------------------------------------------
-# Tests: reindex_files (pipeline function)
-# ---------------------------------------------------------------------------
-
-
-class TestReindexFiles:
-    """reindex_files() correctly removes old nodes and adds new ones."""
-
-    def test_reindex_updates_content(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        # Initial full index.
-        run_pipeline(tmp_repo, storage)
-
-        # Verify initial node exists.
-        node = storage.get_node("function:src/app.py:hello")
-        assert node is not None
-        assert "hello" in node.content
-
-        # Modify the file.
-        (tmp_repo / "src" / "app.py").write_text(
-            "def hello():\n"
-            "    return 'goodbye'\n",
-            encoding="utf-8",
-        )
-
-        # Re-read and reindex.
-        entry = FileEntry(
-            path="src/app.py",
-            content=(tmp_repo / "src" / "app.py").read_text(),
-            language="python",
-        )
-        reindex_files([entry], tmp_repo, storage)
-
-        # Verify updated node.
-        node = storage.get_node("function:src/app.py:hello")
-        assert node is not None
-        assert "goodbye" in node.content
-
-    def test_reindex_handles_new_symbols(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        # Initial full index.
-        run_pipeline(tmp_repo, storage)
-
-        # Add a new function to the file.
-        (tmp_repo / "src" / "app.py").write_text(
-            "def hello():\n"
-            "    return 'hello'\n"
-            "\n"
-            "def world():\n"
-            "    return 'world'\n",
-            encoding="utf-8",
-        )
-
-        entry = FileEntry(
-            path="src/app.py",
-            content=(tmp_repo / "src" / "app.py").read_text(),
-            language="python",
-        )
-        reindex_files([entry], tmp_repo, storage)
-
-        # Both symbols should exist.
-        assert storage.get_node("function:src/app.py:hello") is not None
-        assert storage.get_node("function:src/app.py:world") is not None
-
-    def test_reindex_removes_deleted_symbols(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        # Initial full index.
-        run_pipeline(tmp_repo, storage)
-        assert storage.get_node("function:src/app.py:hello") is not None
-
-        # Remove the function.
-        (tmp_repo / "src" / "app.py").write_text(
-            "# empty file\nX = 1\n",
-            encoding="utf-8",
-        )
-
-        entry = FileEntry(
-            path="src/app.py",
-            content=(tmp_repo / "src" / "app.py").read_text(),
-            language="python",
-        )
-        reindex_files([entry], tmp_repo, storage)
-
-        # Old symbol should be gone.
-        assert storage.get_node("function:src/app.py:hello") is None
-
-
-# ---------------------------------------------------------------------------
 # Tests: _reindex_files (watcher helper)
 # ---------------------------------------------------------------------------
 
@@ -200,7 +105,6 @@ class TestWatcherReindexFiles:
     ) -> None:
         run_pipeline(tmp_repo, storage)
 
-        # Modify a file.
         app_path = tmp_repo / "src" / "app.py"
         app_path.write_text(
             "def hello():\n    return 'updated'\n",
@@ -210,6 +114,7 @@ class TestWatcherReindexFiles:
         count, paths = _reindex_files([app_path], tmp_repo, storage)
 
         assert count == 1
+        assert "src/app.py" in paths
         node = storage.get_node("function:src/app.py:hello")
         assert node is not None
         assert "updated" in node.content
@@ -219,7 +124,6 @@ class TestWatcherReindexFiles:
     ) -> None:
         run_pipeline(tmp_repo, storage)
 
-        # Create a file in an ignored directory.
         cache_dir = tmp_repo / "__pycache__"
         cache_dir.mkdir()
         cached = cache_dir / "module.cpython-311.pyc"
@@ -246,7 +150,6 @@ class TestWatcherReindexFiles:
     ) -> None:
         run_pipeline(tmp_repo, storage)
 
-        # File exists in storage but is now deleted from disk.
         deleted_path = tmp_repo / "src" / "app.py"
         assert storage.get_node("file:src/app.py:") is not None
 
@@ -254,7 +157,6 @@ class TestWatcherReindexFiles:
 
         count, _paths = _reindex_files([deleted_path], tmp_repo, storage)
 
-        # Returns 0 because file no longer exists (was handled as deletion).
         assert count == 0
 
     def test_handles_multiple_files(
@@ -262,7 +164,6 @@ class TestWatcherReindexFiles:
     ) -> None:
         run_pipeline(tmp_repo, storage)
 
-        # Modify both files.
         (tmp_repo / "src" / "app.py").write_text(
             "def hello():\n    return 'v2'\n",
             encoding="utf-8",
@@ -282,12 +183,12 @@ class TestWatcherReindexFiles:
 
 
 # ---------------------------------------------------------------------------
-# Tests: _get_head_sha
+# Tests: get_head_sha
 # ---------------------------------------------------------------------------
 
 
 class TestGetHeadSha:
-    """_get_head_sha returns the current git HEAD."""
+    """get_head_sha returns the current git HEAD."""
 
     def test_returns_sha_in_git_repo(self, tmp_repo: Path) -> None:
         import os
@@ -307,32 +208,13 @@ class TestGetHeadSha:
             capture_output=True,
             env=env,
         )
-        sha = _get_head_sha(tmp_repo)
+        sha = get_head_sha(tmp_repo)
         assert sha is not None
         assert len(sha) == 40
 
     def test_returns_none_outside_git_repo(self, tmp_path: Path) -> None:
-        sha = _get_head_sha(tmp_path)
+        sha = get_head_sha(tmp_path)
         assert sha is None
-
-
-# ---------------------------------------------------------------------------
-# Tests: _reindex_files return type
-# ---------------------------------------------------------------------------
-
-
-class TestReindexFilesReturnType:
-    """_reindex_files returns (count, set_of_paths)."""
-
-    def test_returns_count_and_paths(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        run_pipeline(tmp_repo, storage, full=True, embeddings=False)
-
-        changed = [tmp_repo / "src" / "app.py"]
-        count, paths = _reindex_files(changed, tmp_repo, storage)
-        assert count == 1
-        assert "src/app.py" in paths
 
 
 # ---------------------------------------------------------------------------
@@ -373,19 +255,16 @@ class TestRunIncrementalGlobalPhases:
         """Run global phases twice; verify old communities don't survive."""
         run_pipeline(tmp_repo, storage, full=True, embeddings=False)
 
-        # First incremental run — should create communities.
         _run_incremental_global_phases(
             storage, tmp_repo, dirty_files={"src/app.py"}, run_coupling=False,
         )
         graph1 = storage.load_graph()
         comm_count_1 = len(list(graph1.get_nodes_by_label(NodeLabel.COMMUNITY)))
 
-        # Second incremental run — old communities should be deleted before new ones.
         _run_incremental_global_phases(
             storage, tmp_repo, dirty_files={"src/app.py"}, run_coupling=False,
         )
         graph2 = storage.load_graph()
         comm_count_2 = len(list(graph2.get_nodes_by_label(NodeLabel.COMMUNITY)))
 
-        # Community count should be stable, not doubled.
         assert comm_count_2 == comm_count_1

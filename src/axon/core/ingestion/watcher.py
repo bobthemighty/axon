@@ -20,8 +20,8 @@ from pathlib import Path
 from axon.config.ignore import load_gitignore, should_ignore
 from axon.config.languages import is_supported
 from axon.core.ingestion.pipeline import (
-    _get_head_sha,
     _run_incremental_global_phases,
+    get_head_sha,
 )
 from axon.core.ingestion.walker import FileEntry, read_file
 from axon.core.storage.base import StorageBackend
@@ -113,7 +113,7 @@ async def watch_repo(
     last_change_time: float = 0.0
     first_dirty_time: float = 0.0
     global_lock = asyncio.Lock()
-    last_known_commit = _get_head_sha(repo_path)
+    last_known_commit = get_head_sha(repo_path)
 
     logger.info("Watching %s for changes...", repo_path)
 
@@ -154,7 +154,7 @@ async def watch_repo(
             dirty_files.clear()
             first_dirty_time = 0.0
 
-            current_commit = await asyncio.to_thread(_get_head_sha, repo_path)
+            current_commit = await asyncio.to_thread(get_head_sha, repo_path)
             run_coupling = current_commit != last_known_commit
             if run_coupling:
                 last_known_commit = current_commit

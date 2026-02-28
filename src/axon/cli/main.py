@@ -82,7 +82,7 @@ def _register_in_global_registry(meta: dict, repo_path: Path) -> None:
 
 def _build_meta(result: "PipelineResult", repo_path: Path) -> dict:  # noqa: F821
     """Build the meta.json dict from a pipeline result."""
-    from axon.core.ingestion.pipeline import _get_head_sha
+    from axon.core.ingestion.pipeline import get_head_sha
 
     meta: dict = {
         "version": __version__,
@@ -101,7 +101,7 @@ def _build_meta(result: "PipelineResult", repo_path: Path) -> dict:  # noqa: F82
         "last_indexed_at": datetime.now(tz=timezone.utc).isoformat(),
     }
 
-    head_sha = _get_head_sha(repo_path)
+    head_sha = get_head_sha(repo_path)
     if head_sha:
         meta["last_indexed_commit"] = head_sha
 

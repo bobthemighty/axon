@@ -19,7 +19,6 @@ from axon.core.ingestion.pipeline import (
 from axon.core.ingestion.walker import FileEntry
 from axon.core.storage.kuzu_backend import KuzuBackend
 
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -76,91 +75,44 @@ def storage(tmp_path: Path) -> KuzuBackend:
 
 
 # ---------------------------------------------------------------------------
-# test_run_pipeline_basic
+# run_pipeline basics (shared fixture — single pipeline run)
 # ---------------------------------------------------------------------------
 
 
-class TestRunPipelineBasic:
-    """run_pipeline completes without error and returns a PipelineResult."""
+class TestRunPipeline:
+    """Core pipeline behaviour on the 3-file fixture."""
 
-    def test_run_pipeline_basic(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        _, result = run_pipeline(tmp_repo, storage)
+    @pytest.fixture()
+    def pipeline_output(self, tmp_repo: Path, storage: KuzuBackend):
+        calls: list[tuple[str, float]] = []
 
+        def cb(phase: str, pct: float) -> None:
+            calls.append((phase, pct))
+
+        graph, result = run_pipeline(
+            tmp_repo, storage, progress_callback=cb,
+        )
+        return graph, result, calls, storage
+
+    def test_returns_pipeline_result(self, pipeline_output) -> None:
+        _, result, _, _ = pipeline_output
         assert isinstance(result, PipelineResult)
         assert result.duration_seconds > 0.0
 
-
-# ---------------------------------------------------------------------------
-# test_run_pipeline_file_count
-# ---------------------------------------------------------------------------
-
-
-class TestRunPipelineFileCount:
-    """The result reports exactly 3 files from the fixture repo."""
-
-    def test_run_pipeline_file_count(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        _, result = run_pipeline(tmp_repo, storage)
-
+    def test_file_count(self, pipeline_output) -> None:
+        _, result, _, _ = pipeline_output
         assert result.files == 3
 
-
-# ---------------------------------------------------------------------------
-# test_run_pipeline_finds_symbols
-# ---------------------------------------------------------------------------
-
-
-class TestRunPipelineFindsSymbols:
-    """At least 3 symbols are discovered (main, validate, helper)."""
-
-    def test_run_pipeline_finds_symbols(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        _, result = run_pipeline(tmp_repo, storage)
-
+    def test_finds_symbols(self, pipeline_output) -> None:
+        _, result, _, _ = pipeline_output
         assert result.symbols >= 3
 
-
-# ---------------------------------------------------------------------------
-# test_run_pipeline_finds_relationships
-# ---------------------------------------------------------------------------
-
-
-class TestRunPipelineFindsRelationships:
-    """Relationships are created (CONTAINS, DEFINES, IMPORTS, CALLS)."""
-
-    def test_run_pipeline_finds_relationships(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        _, result = run_pipeline(tmp_repo, storage)
-
+    def test_finds_relationships(self, pipeline_output) -> None:
+        _, result, _, _ = pipeline_output
         assert result.relationships > 0
 
-
-# ---------------------------------------------------------------------------
-# test_run_pipeline_progress_callback
-# ---------------------------------------------------------------------------
-
-
-class TestRunPipelineProgressCallback:
-    """The progress callback is invoked with expected phase names."""
-
-    def test_run_pipeline_progress_callback(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        calls: list[tuple[str, float]] = []
-
-        def callback(phase: str, pct: float) -> None:
-            calls.append((phase, pct))
-
-        run_pipeline(tmp_repo, storage, progress_callback=callback)
-
-        # At minimum, every phase should report start (0.0) and end (1.0).
-        assert len(calls) >= 2
-
+    def test_progress_phases(self, pipeline_output) -> None:
+        _, _, calls, _ = pipeline_output
         phase_names = {name for name, _ in calls}
         assert "Walking files" in phase_names
         assert "Processing structure" in phase_names
@@ -170,22 +122,8 @@ class TestRunPipelineProgressCallback:
         assert "Extracting heritage" in phase_names
         assert "Loading to storage" in phase_names
 
-
-# ---------------------------------------------------------------------------
-# test_run_pipeline_loads_to_storage
-# ---------------------------------------------------------------------------
-
-
-class TestRunPipelineLoadsToStorage:
-    """After the pipeline runs, nodes are retrievable from storage."""
-
-    def test_run_pipeline_loads_to_storage(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        run_pipeline(tmp_repo, storage)
-
-        # File nodes should be stored. The walker produces paths relative to
-        # repo root, so "src/main.py" should exist as a File node.
+    def test_loads_to_storage(self, pipeline_output) -> None:
+        _, _, _, storage = pipeline_output
         node = storage.get_node("file:src/main.py:")
         assert node is not None
         assert node.name == "main.py"
@@ -263,65 +201,44 @@ def rich_storage(tmp_path: Path) -> KuzuBackend:
 
 
 # ---------------------------------------------------------------------------
-# test_run_pipeline_full_phases
+# Full-phase tests (phases 7-11) and progress
 # ---------------------------------------------------------------------------
 
 
 class TestRunPipelineFullPhases:
     """Pipeline phases 7-11 populate the corresponding PipelineResult fields."""
 
-    def test_run_pipeline_full_phases(
-        self, rich_repo: Path, rich_storage: KuzuBackend
-    ) -> None:
-        _, result = run_pipeline(rich_repo, rich_storage)
+    @pytest.fixture()
+    def pipeline_output(self, rich_repo: Path, rich_storage: KuzuBackend):
+        calls: list[tuple[str, float]] = []
 
-        # Basic sanity checks.
+        def cb(phase: str, pct: float) -> None:
+            calls.append((phase, pct))
+
+        graph, result = run_pipeline(
+            rich_repo, rich_storage, progress_callback=cb,
+        )
+        return graph, result, calls
+
+    def test_full_phases_result(self, pipeline_output) -> None:
+        _, result, _ = pipeline_output
+
         assert isinstance(result, PipelineResult)
         assert result.files == 5
-        assert result.symbols >= 5  # User, __init__, validate, check, verify, orphan_func
+        assert result.symbols >= 5
         assert result.relationships > 0
         assert result.duration_seconds > 0.0
 
-        # Phase 8 (communities) and Phase 9 (processes) return ints >= 0.
-        # The exact count depends on the graph structure, but they must be
-        # non-negative integers.
-        assert isinstance(result.clusters, int)
-        assert result.clusters >= 0
+        assert isinstance(result.clusters, int) and result.clusters >= 0
+        assert isinstance(result.processes, int) and result.processes >= 0
+        assert isinstance(result.dead_code, int) and result.dead_code >= 1
+        assert isinstance(result.coupled_pairs, int) and result.coupled_pairs == 0
 
-        assert isinstance(result.processes, int)
-        assert result.processes >= 0
-
-        # Phase 10 (dead code): orphan_func has no callers and is not a
-        # constructor, test function, or dunder -- it should be flagged.
-        assert isinstance(result.dead_code, int)
-        assert result.dead_code >= 1
-
-        # Phase 11 (coupling): no git repo, so coupling should be 0.
-        assert isinstance(result.coupled_pairs, int)
-        assert result.coupled_pairs == 0
-
-
-# ---------------------------------------------------------------------------
-# test_run_pipeline_progress_includes_new_phases
-# ---------------------------------------------------------------------------
-
-
-class TestRunPipelineProgressIncludesNewPhases:
-    """Progress callback includes phase names for phases 7-11."""
-
-    def test_run_pipeline_progress_includes_new_phases(
-        self, rich_repo: Path, rich_storage: KuzuBackend
-    ) -> None:
-        calls: list[tuple[str, float]] = []
-
-        def callback(phase: str, pct: float) -> None:
-            calls.append((phase, pct))
-
-        run_pipeline(rich_repo, rich_storage, progress_callback=callback)
-
+    def test_progress_includes_all_phases(self, pipeline_output) -> None:
+        _, _, calls = pipeline_output
         phase_names = {name for name, _ in calls}
 
-        # Phases 1-6 (existing).
+        # Phases 1-6.
         assert "Walking files" in phase_names
         assert "Processing structure" in phase_names
         assert "Parsing code" in phase_names
@@ -329,17 +246,15 @@ class TestRunPipelineProgressIncludesNewPhases:
         assert "Tracing calls" in phase_names
         assert "Extracting heritage" in phase_names
 
-        # Phases 7-11 (new).
+        # Phases 7-11.
         assert "Analyzing types" in phase_names
         assert "Detecting communities" in phase_names
         assert "Detecting execution flows" in phase_names
         assert "Finding dead code" in phase_names
         assert "Analyzing git history" in phase_names
-
-        # Storage loading (always present).
         assert "Loading to storage" in phase_names
 
-        # Every phase reports both start (0.0) and end (1.0).
+        # Every phase reports both start and end.
         for phase_name in phase_names:
             phase_pcts = {pct for name, pct in calls if name == phase_name}
             assert 0.0 in phase_pcts, f"{phase_name} missing 0.0 progress"
@@ -380,7 +295,6 @@ class TestRunPipelineEmbeddings:
         ):
             _, result = run_pipeline(rich_repo, rich_storage)
 
-        # symbols and relationships are computed before the embedding step
         assert result.symbols >= 5
         assert result.relationships > 0
         assert result.embeddings == 0
@@ -441,12 +355,10 @@ class TestReindexPreservesInboundEdges:
         """main.py CALLS validate in auth.py. Reindexing auth.py must keep the edge."""
         run_pipeline(tmp_repo, storage, embeddings=False)
 
-        # Verify the cross-file CALLS edge exists (main -> validate).
         callers = storage.get_callers("function:src/auth.py:validate")
         caller_ids = {c.id for c in callers}
         assert "function:src/main.py:main" in caller_ids
 
-        # Now reindex only auth.py (simulates a file edit).
         entry = FileEntry(
             path="src/auth.py",
             content=(tmp_repo / "src" / "auth.py").read_text(),
@@ -454,7 +366,6 @@ class TestReindexPreservesInboundEdges:
         )
         reindex_files([entry], tmp_repo, storage)
 
-        # The CALLS edge from main.py -> validate MUST survive.
         callers_after = storage.get_callers("function:src/auth.py:validate")
         caller_ids_after = {c.id for c in callers_after}
         assert "function:src/main.py:main" in caller_ids_after
@@ -465,13 +376,11 @@ class TestReindexPreservesInboundEdges:
         """If the source symbol no longer exists, the stashed edge is not restored."""
         run_pipeline(tmp_repo, storage, embeddings=False)
 
-        # Rewrite main.py to remove the main() function entirely.
         (tmp_repo / "src" / "main.py").write_text(
             "# empty\nX = 1\n",
             encoding="utf-8",
         )
 
-        # Reindex both files (main.py loses main(), auth.py unchanged).
         entries = [
             FileEntry(
                 path="src/main.py",
@@ -486,7 +395,6 @@ class TestReindexPreservesInboundEdges:
         ]
         reindex_files(entries, tmp_repo, storage)
 
-        # main() was deleted, so the old CALLS edge should NOT be restored.
         callers = storage.get_callers("function:src/auth.py:validate")
         caller_ids = {c.id for c in callers}
         assert "function:src/main.py:main" not in caller_ids
@@ -497,7 +405,6 @@ class TestReindexPreservesInboundEdges:
         """Reindexing a file with no inbound cross-file edges works cleanly."""
         run_pipeline(tmp_repo, storage, embeddings=False)
 
-        # utils.py has no cross-file inbound CALLS edges in this fixture.
         entry = FileEntry(
             path="src/utils.py",
             content=(tmp_repo / "src" / "utils.py").read_text(),
@@ -505,7 +412,6 @@ class TestReindexPreservesInboundEdges:
         )
         reindex_files([entry], tmp_repo, storage)
 
-        # helper should still exist.
         assert storage.get_node("function:src/utils.py:helper") is not None
 
     def test_no_duplicate_edges_when_both_files_dirty(
@@ -514,7 +420,6 @@ class TestReindexPreservesInboundEdges:
         """Reindexing both files of a cross-file edge must not create duplicates."""
         run_pipeline(tmp_repo, storage, embeddings=False)
 
-        # Reindex both main.py and auth.py together.
         entries = [
             FileEntry(
                 path="src/main.py",
@@ -529,10 +434,10 @@ class TestReindexPreservesInboundEdges:
         ]
         reindex_files(entries, tmp_repo, storage)
 
-        # The CALLS edge main -> validate should exist exactly once.
         callers = storage.get_callers("function:src/auth.py:validate")
         caller_ids = [c.id for c in callers]
         assert caller_ids.count("function:src/main.py:main") == 1
+
 
 # ---------------------------------------------------------------------------
 # _git_changed_files
@@ -570,7 +475,6 @@ class TestGitChangedFiles:
 
         sha1 = self._init_git(tmp_repo)
 
-        # Modify a file and commit.
         (tmp_repo / "src" / "main.py").write_text("# changed\n", encoding="utf-8")
         env = {
             **os.environ,
@@ -602,57 +506,13 @@ class TestGitChangedFiles:
 
 
 # ---------------------------------------------------------------------------
-# _compute_changed_files
+# _compute_changed_files — edge cases only
+# (standard add/modify/delete paths are covered by TestIncrementalPipeline)
 # ---------------------------------------------------------------------------
 
 
 class TestComputeChangedFiles:
-    """_compute_changed_files detects added, modified, and deleted files."""
-
-    def test_detects_modified_file(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        run_pipeline(tmp_repo, storage, embeddings=False)
-
-        # Modify a file on disk.
-        (tmp_repo / "src" / "main.py").write_text("# changed\n", encoding="utf-8")
-
-        added, modified, deleted = _compute_changed_files(tmp_repo, storage)
-        assert "src/main.py" in modified
-
-    def test_detects_new_file(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        run_pipeline(tmp_repo, storage, embeddings=False)
-
-        # Add a new file.
-        (tmp_repo / "src" / "new_module.py").write_text(
-            "def new_func():\n    pass\n", encoding="utf-8"
-        )
-
-        added, modified, deleted = _compute_changed_files(tmp_repo, storage)
-        assert "src/new_module.py" in added
-
-    def test_detects_deleted_file(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        run_pipeline(tmp_repo, storage, embeddings=False)
-
-        # Delete a file.
-        (tmp_repo / "src" / "utils.py").unlink()
-
-        added, modified, deleted = _compute_changed_files(tmp_repo, storage)
-        assert "src/utils.py" in deleted
-
-    def test_returns_empty_when_nothing_changed(
-        self, tmp_repo: Path, storage: KuzuBackend
-    ) -> None:
-        run_pipeline(tmp_repo, storage, embeddings=False)
-
-        added, modified, deleted = _compute_changed_files(tmp_repo, storage)
-        assert len(added) == 0
-        assert len(modified) == 0
-        assert len(deleted) == 0
+    """Edge cases for _compute_changed_files."""
 
     def test_unreadable_file_treated_as_unchanged(
         self, tmp_repo: Path, storage: KuzuBackend
@@ -665,7 +525,6 @@ class TestComputeChangedFiles:
 
         run_pipeline(tmp_repo, storage, embeddings=False)
 
-        # Make a file unreadable.
         target = tmp_repo / "src" / "utils.py"
         target.chmod(0o000)
 
@@ -687,7 +546,7 @@ class TestIncrementalPipeline:
     def test_no_changes_returns_incremental(
         self, tmp_repo: Path, storage: KuzuBackend
     ) -> None:
-        """Second run with no changes → incremental=True, changed_files=0."""
+        """Second run with no changes -> incremental=True, changed_files=0."""
         run_pipeline(tmp_repo, storage, full=True, embeddings=False)
 
         _, result = run_pipeline(tmp_repo, storage, full=False, embeddings=False)
@@ -698,7 +557,7 @@ class TestIncrementalPipeline:
     def test_modified_file_is_reindexed(
         self, tmp_repo: Path, storage: KuzuBackend
     ) -> None:
-        """Modified file → changed_files >= 1 and content is updated."""
+        """Modified file -> changed_files >= 1 and content is updated."""
         run_pipeline(tmp_repo, storage, full=True, embeddings=False)
 
         (tmp_repo / "src" / "utils.py").write_text(
@@ -718,7 +577,7 @@ class TestIncrementalPipeline:
     def test_deleted_file_removed_from_storage(
         self, tmp_repo: Path, storage: KuzuBackend
     ) -> None:
-        """Deleted file → removed from storage."""
+        """Deleted file -> removed from storage."""
         run_pipeline(tmp_repo, storage, full=True, embeddings=False)
         assert storage.get_node("file:src/utils.py:") is not None
 
@@ -733,7 +592,7 @@ class TestIncrementalPipeline:
     def test_new_file_is_indexed(
         self, tmp_repo: Path, storage: KuzuBackend
     ) -> None:
-        """New file → indexed."""
+        """New file -> indexed."""
         run_pipeline(tmp_repo, storage, full=True, embeddings=False)
 
         (tmp_repo / "src" / "new_mod.py").write_text(
@@ -750,7 +609,7 @@ class TestIncrementalPipeline:
     def test_full_true_always_non_incremental(
         self, tmp_repo: Path, storage: KuzuBackend
     ) -> None:
-        """full=True → always incremental=False."""
+        """full=True -> always incremental=False."""
         run_pipeline(tmp_repo, storage, full=True, embeddings=False)
 
         _, result = run_pipeline(tmp_repo, storage, full=True, embeddings=False)
@@ -763,11 +622,9 @@ class TestIncrementalPipeline:
         """End-to-end: cross-file edges survive an incremental reindex."""
         run_pipeline(tmp_repo, storage, full=True, embeddings=False)
 
-        # Verify the edge exists.
         callers = storage.get_callers("function:src/auth.py:validate")
         assert any(c.id == "function:src/main.py:main" for c in callers)
 
-        # Touch auth.py (no semantic change) to trigger reindex.
         (tmp_repo / "src" / "auth.py").write_text(
             "from .utils import helper\n"
             "\n"
@@ -779,7 +636,6 @@ class TestIncrementalPipeline:
         _, result = run_pipeline(tmp_repo, storage, full=False, embeddings=False)
         assert result.incremental is True
 
-        # The cross-file edge must survive.
         callers_after = storage.get_callers("function:src/auth.py:validate")
         assert any(c.id == "function:src/main.py:main" for c in callers_after)
 

@@ -4,7 +4,7 @@ Runs all ingestion phases in sequence, populates an in-memory knowledge graph,
 bulk-loads it into a storage backend, and returns a summary of the results.
 
 Phases executed:
-    0. Incremental diff (reserved -- not yet implemented)
+    0. Incremental diff (content-hash + git hint)
     1. File walking
     2. Structure processing (File/Folder nodes + CONTAINS edges)
     3. Code parsing (symbol nodes + DEFINES edges)
@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from axon.config.ignore import load_gitignore
-from axon.core.embeddings.embedder import embed_graph
+from axon.core.embeddings.embedder import embed_graph, embed_nodes
 from axon.core.graph.graph import KnowledgeGraph
 from axon.core.graph.model import GraphRelationship, NodeLabel, RelType
 from axon.core.ingestion.calls import process_calls
@@ -99,9 +99,10 @@ def _compute_changed_files(
         git_changed = _git_changed_files(repo_path, last_commit)
 
     # Build on-disk hash map.
+    resolved = repo_path.resolve()
     on_disk: dict[str, str] = {}
     for abs_path in discover_files(repo_path, gitignore):
-        rel = str(abs_path.relative_to(repo_path.resolve()))
+        rel = str(abs_path.relative_to(resolved))
         if git_changed is not None and rel not in git_changed and rel in indexed:
             # Git says unchanged and we already have it — trust the old hash.
             on_disk[rel] = indexed[rel]
@@ -114,6 +115,8 @@ def _compute_changed_files(
             # indexed data for files that are temporarily unreadable.
             if rel in indexed:
                 on_disk[rel] = indexed[rel]
+            else:
+                logger.debug("Skipping unreadable new file: %s", rel)
 
     indexed_paths = set(indexed)
     on_disk_paths = set(on_disk)
@@ -144,6 +147,7 @@ class PipelineResult:
     incremental: bool = False
     changed_files: int = 0
 
+
 _SYMBOL_LABELS: frozenset[NodeLabel] = frozenset(NodeLabel) - {
     NodeLabel.FILE,
     NodeLabel.FOLDER,
@@ -151,7 +155,8 @@ _SYMBOL_LABELS: frozenset[NodeLabel] = frozenset(NodeLabel) - {
     NodeLabel.PROCESS,
 }
 
-def _get_head_sha(repo_path: Path) -> str | None:
+
+def get_head_sha(repo_path: Path) -> str | None:
     """Return the current git HEAD sha, or None if not in a git repo."""
     try:
         result = subprocess.run(
@@ -192,7 +197,6 @@ def _run_incremental_global_phases(
     run_coupling: bool = False,
 ) -> None:
     """Run global phases incrementally using graph hydrated from storage."""
-    from axon.core.embeddings.embedder import embed_nodes
 
     storage.delete_synthetic_nodes()
 
@@ -278,7 +282,7 @@ def run_pipeline(
         Pass ``None`` to skip storage loading.
     full:
         When ``True``, skip incremental-diff logic (Phase 0) and force a full
-        re-index.  Currently Phase 0 is a no-op regardless of this flag.
+        re-index.
     progress_callback:
         Optional ``(phase_name, progress)`` callback where *progress* is a
         float in ``[0.0, 1.0]``.
@@ -441,6 +445,7 @@ def run_pipeline(
 
     return graph, result
 
+
 def reindex_files(
     file_entries: list[FileEntry],
     repo_path: Path,
@@ -502,6 +507,7 @@ def reindex_files(
     storage.rebuild_fts_indexes()
 
     return graph
+
 
 def build_graph(repo_path: Path) -> KnowledgeGraph:
     """Run phases 1-11 and return the in-memory graph (no storage load).

@@ -20,6 +20,7 @@ Phases executed:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import subprocess
@@ -56,6 +57,75 @@ def _read_meta(repo_path: Path) -> dict[str, Any] | None:
         return json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _git_changed_files(repo_path: Path, since_commit: str) -> set[str] | None:
+    """Return files changed between *since_commit* and HEAD, or ``None`` on failure."""
+    try:
+        result = subprocess.run(
+            ["git", "diff", "--name-only", since_commit, "HEAD"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0:
+            return {line for line in result.stdout.strip().splitlines() if line}
+    except Exception:
+        pass
+    return None
+
+
+def _compute_changed_files(
+    repo_path: Path,
+    storage: StorageBackend,
+    last_commit: str | None = None,
+) -> tuple[set[str], set[str], set[str]]:
+    """Compute ``(added, modified, deleted)`` file sets by content hash.
+
+    Compares the storage's indexed file hashes against the current on-disk
+    state.  *last_commit* is used as an optimisation hint via
+    :func:`_git_changed_files` to narrow the set of files to check, but
+    content hashes are authoritative.
+    """
+    from axon.core.ingestion.walker import discover_files
+
+    gitignore = load_gitignore(repo_path)
+    indexed = storage.get_indexed_files()
+
+    # Narrow candidate set when we have a valid commit range.
+    git_changed: set[str] | None = None
+    if last_commit:
+        git_changed = _git_changed_files(repo_path, last_commit)
+
+    # Build on-disk hash map.
+    on_disk: dict[str, str] = {}
+    for abs_path in discover_files(repo_path, gitignore):
+        rel = str(abs_path.relative_to(repo_path.resolve()))
+        if git_changed is not None and rel not in git_changed and rel in indexed:
+            # Git says unchanged and we already have it — trust the old hash.
+            on_disk[rel] = indexed[rel]
+            continue
+        try:
+            content = abs_path.read_text(encoding="utf-8")
+            on_disk[rel] = hashlib.sha256(content.encode()).hexdigest()
+        except (UnicodeDecodeError, OSError):
+            # Treat unreadable files as unchanged to avoid deleting valid
+            # indexed data for files that are temporarily unreadable.
+            if rel in indexed:
+                on_disk[rel] = indexed[rel]
+
+    indexed_paths = set(indexed)
+    on_disk_paths = set(on_disk)
+
+    added = on_disk_paths - indexed_paths
+    deleted = indexed_paths - on_disk_paths
+    modified = {
+        p for p in indexed_paths & on_disk_paths
+        if indexed[p] != on_disk[p]
+    }
+
+    return added, modified, deleted
 
 
 @dataclass

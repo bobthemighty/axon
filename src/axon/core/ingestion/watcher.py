@@ -14,14 +14,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import subprocess
 import time
 from pathlib import Path
 
 from axon.config.ignore import load_gitignore, should_ignore
 from axon.config.languages import is_supported
-from axon.core.graph.graph import KnowledgeGraph
-from axon.core.graph.model import NodeLabel, RelType
+from axon.core.ingestion.pipeline import (
+    _get_head_sha,
+    _run_incremental_global_phases,
+)
 from axon.core.ingestion.walker import FileEntry, read_file
 from axon.core.storage.base import StorageBackend
 
@@ -36,23 +37,6 @@ MAX_DIRTY_AGE = 60.0
 
 # How often watchfiles yields (controls quiet-period check granularity).
 _POLL_INTERVAL_MS = 500
-
-
-def _get_head_sha(repo_path: Path) -> str | None:
-    """Return the current git HEAD sha, or None if not in a git repo."""
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            return result.stdout.strip()
-    except Exception:
-        pass
-    return None
 
 
 def _reindex_files(
@@ -100,89 +84,6 @@ def _reindex_files(
         reindex_files(entries, repo_path, storage)
 
     return len(entries), reindexed_paths
-
-
-def _compute_dirty_node_ids(graph: KnowledgeGraph, dirty_files: set[str]) -> set[str]:
-    """Find all node IDs in dirty files + their immediate CALLS neighbors."""
-    if not dirty_files:
-        return set()
-
-    dirty_node_ids = {n.id for n in graph.iter_nodes() if n.file_path in dirty_files}
-
-    neighbor_ids: set[str] = set()
-    for node_id in dirty_node_ids:
-        for rel in graph.get_outgoing(node_id, RelType.CALLS):
-            neighbor_ids.add(rel.target)
-        for rel in graph.get_incoming(node_id, RelType.CALLS):
-            neighbor_ids.add(rel.source)
-
-    return dirty_node_ids | neighbor_ids
-
-
-def _run_incremental_global_phases(
-    storage: StorageBackend,
-    repo_path: Path,
-    dirty_files: set[str],
-    run_coupling: bool = False,
-) -> None:
-    """Run global phases incrementally using graph hydrated from storage."""
-    from axon.core.ingestion.community import process_communities
-    from axon.core.ingestion.coupling import process_coupling
-    from axon.core.ingestion.dead_code import process_dead_code
-    from axon.core.ingestion.processes import process_processes
-    from axon.core.embeddings.embedder import embed_nodes
-
-    storage.delete_synthetic_nodes()
-
-    logger.info("Hydrating graph from storage...")
-    graph = storage.load_graph()
-    num_communities = process_communities(graph)
-    logger.info("Communities: %d", num_communities)
-
-    num_processes = process_processes(graph)
-    logger.info("Processes: %d", num_processes)
-
-    num_dead = process_dead_code(graph)
-    logger.info("Dead code: %d", num_dead)
-
-    new_nodes = (
-        list(graph.get_nodes_by_label(NodeLabel.COMMUNITY))
-        + list(graph.get_nodes_by_label(NodeLabel.PROCESS))
-    )
-    new_rels = (
-        list(graph.get_relationships_by_type(RelType.MEMBER_OF))
-        + list(graph.get_relationships_by_type(RelType.STEP_IN_PROCESS))
-    )
-    if new_nodes:
-        storage.add_nodes(new_nodes)
-    if new_rels:
-        storage.add_relationships(new_rels)
-
-    dead_ids = {n.id for n in graph.iter_nodes() if n.is_dead}
-    alive_ids = {n.id for n in graph.iter_nodes() if not n.is_dead}
-    storage.update_dead_flags(dead_ids, alive_ids)
-
-    if run_coupling:
-        storage.remove_relationships_by_type(RelType.COUPLED_WITH)
-        num_coupled = process_coupling(graph, repo_path)
-        coupled_rels = list(graph.get_relationships_by_type(RelType.COUPLED_WITH))
-        if coupled_rels:
-            storage.add_relationships(coupled_rels)
-        logger.info("Coupling: %d pairs", num_coupled)
-
-    dirty_node_ids = _compute_dirty_node_ids(graph, dirty_files)
-    if dirty_node_ids:
-        logger.info("Re-embedding %d nodes...", len(dirty_node_ids))
-        try:
-            embeddings = embed_nodes(graph, dirty_node_ids)
-            if embeddings:
-                storage.upsert_embeddings(embeddings)
-        except Exception:
-            logger.warning("Incremental embedding failed", exc_info=True)
-
-    storage.rebuild_fts_indexes()
-
-    logger.info("Incremental global phases complete.")
 
 
 async def watch_repo(

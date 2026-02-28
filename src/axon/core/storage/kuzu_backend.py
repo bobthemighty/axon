@@ -566,6 +566,57 @@ class KuzuBackend:
             )
         return results
 
+    def get_inbound_cross_file_edges(self, file_path: str) -> list[GraphRelationship]:
+        """Return relationships from other files that target nodes in *file_path*."""
+        assert self._conn is not None
+        query = (
+            "MATCH (src)-[r:CodeRelation]->(tgt) "
+            "WHERE tgt.file_path = $fp AND src.file_path <> $fp "
+            "RETURN src.id, tgt.id, r.rel_type, r.confidence, r.role, "
+            "r.step_number, r.strength, r.co_changes, r.symbols"
+        )
+        edges: list[GraphRelationship] = []
+        try:
+            result = self._conn.execute(query, parameters={"fp": file_path})
+            while result.has_next():
+                row = result.get_next()
+                src_id: str = row[0] or ""
+                tgt_id: str = row[1] or ""
+                rel_type_str: str = row[2] or ""
+
+                rel_type = _REL_TYPE_MAP.get(rel_type_str)
+                if rel_type is None:
+                    continue
+
+                rel_id = f"{rel_type_str}:{src_id}->{tgt_id}"
+
+                props: dict[str, Any] = {}
+                if row[3] is not None:
+                    props["confidence"] = float(row[3])
+                if row[4] is not None and row[4] != "":
+                    props["role"] = str(row[4])
+                if row[5] is not None and row[5] != 0:
+                    props["step_number"] = int(row[5])
+                if row[6] is not None and row[6] != 0.0:
+                    props["strength"] = float(row[6])
+                if row[7] is not None and row[7] != 0:
+                    props["co_changes"] = int(row[7])
+                if row[8] is not None and row[8] != "":
+                    props["symbols"] = str(row[8])
+
+                edges.append(
+                    GraphRelationship(
+                        id=rel_id,
+                        type=rel_type,
+                        source=src_id,
+                        target=tgt_id,
+                        properties=props,
+                    )
+                )
+        except Exception:
+            logger.debug("get_inbound_cross_file_edges failed for %s", file_path, exc_info=True)
+        return edges
+
     def get_indexed_files(self) -> dict[str, str]:
         """Return ``{file_path: sha256(content)}`` for all File nodes.
 

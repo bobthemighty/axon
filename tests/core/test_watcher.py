@@ -7,12 +7,15 @@ from pathlib import Path
 
 import pytest
 
-from axon.core.ingestion.pipeline import reindex_files, run_pipeline
+from axon.core.ingestion.pipeline import (
+    _compute_dirty_node_ids,
+    _get_head_sha,
+    _run_incremental_global_phases,
+    reindex_files,
+    run_pipeline,
+)
 from axon.core.ingestion.watcher import (
     _reindex_files,
-    _get_head_sha,
-    _compute_dirty_node_ids,
-    _run_incremental_global_phases,
     QUIET_PERIOD,
 )
 from axon.core.graph.model import NodeLabel

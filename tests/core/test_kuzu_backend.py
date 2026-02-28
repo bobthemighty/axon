@@ -506,3 +506,41 @@ class TestRemoveRelationshipsByType:
         rel_types = [r.type for r in graph.iter_relationships()]
         assert RelType.CALLS in rel_types
         assert RelType.COUPLED_WITH not in rel_types
+
+
+# ---------------------------------------------------------------------------
+# get_inbound_cross_file_edges
+# ---------------------------------------------------------------------------
+
+
+class TestGetInboundCrossFileEdges:
+    def test_empty_db_returns_empty(self, backend: KuzuBackend) -> None:
+        result = backend.get_inbound_cross_file_edges("src/a.py")
+        assert result == []
+
+    def test_returns_cross_file_edge(self, backend: KuzuBackend) -> None:
+        """An edge from src/a.py -> src/b.py should be returned for src/b.py."""
+        caller = _make_node(name="caller", file_path="src/a.py")
+        callee = _make_node(name="callee", file_path="src/b.py")
+        backend.add_nodes([caller, callee])
+
+        rel = _make_rel(caller.id, callee.id, RelType.CALLS)
+        backend.add_relationships([rel])
+
+        edges = backend.get_inbound_cross_file_edges("src/b.py")
+        assert len(edges) == 1
+        assert edges[0].source == caller.id
+        assert edges[0].target == callee.id
+        assert edges[0].type == RelType.CALLS
+
+    def test_excludes_same_file_edge(self, backend: KuzuBackend) -> None:
+        """An edge within the same file should NOT be returned."""
+        n1 = _make_node(name="func_a", file_path="src/a.py")
+        n2 = _make_node(name="func_b", file_path="src/a.py")
+        backend.add_nodes([n1, n2])
+
+        rel = _make_rel(n1.id, n2.id, RelType.CALLS)
+        backend.add_relationships([rel])
+
+        edges = backend.get_inbound_cross_file_edges("src/a.py")
+        assert edges == []

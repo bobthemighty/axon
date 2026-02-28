@@ -20,14 +20,18 @@ Phases executed:
 
 from __future__ import annotations
 
+import json
+import logging
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from axon.config.ignore import load_gitignore
 from axon.core.graph.graph import KnowledgeGraph
-from axon.core.graph.model import NodeLabel
+from axon.core.graph.model import GraphRelationship, NodeLabel, RelType
 from axon.core.embeddings.embedder import embed_graph
 from axon.core.ingestion.calls import process_calls
 from axon.core.ingestion.community import process_communities
@@ -41,6 +45,18 @@ from axon.core.ingestion.structure import process_structure
 from axon.core.ingestion.types import process_types
 from axon.core.ingestion.walker import FileEntry, walk_repo
 from axon.core.storage.base import StorageBackend
+
+logger = logging.getLogger(__name__)
+
+
+def _read_meta(repo_path: Path) -> dict[str, Any] | None:
+    """Read ``.axon/meta.json`` and return its contents, or ``None`` if missing/corrupt."""
+    meta_path = repo_path / ".axon" / "meta.json"
+    try:
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
 
 @dataclass
 class PipelineResult:
@@ -64,6 +80,102 @@ _SYMBOL_LABELS: frozenset[NodeLabel] = frozenset(NodeLabel) - {
     NodeLabel.COMMUNITY,
     NodeLabel.PROCESS,
 }
+
+def _get_head_sha(repo_path: Path) -> str | None:
+    """Return the current git HEAD sha, or None if not in a git repo."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _compute_dirty_node_ids(graph: KnowledgeGraph, dirty_files: set[str]) -> set[str]:
+    """Find all node IDs in dirty files + their immediate CALLS neighbors."""
+    if not dirty_files:
+        return set()
+
+    dirty_node_ids = {n.id for n in graph.iter_nodes() if n.file_path in dirty_files}
+
+    neighbor_ids: set[str] = set()
+    for node_id in dirty_node_ids:
+        for rel in graph.get_outgoing(node_id, RelType.CALLS):
+            neighbor_ids.add(rel.target)
+        for rel in graph.get_incoming(node_id, RelType.CALLS):
+            neighbor_ids.add(rel.source)
+
+    return dirty_node_ids | neighbor_ids
+
+
+def _run_incremental_global_phases(
+    storage: StorageBackend,
+    repo_path: Path,
+    dirty_files: set[str],
+    run_coupling: bool = False,
+) -> None:
+    """Run global phases incrementally using graph hydrated from storage."""
+    from axon.core.embeddings.embedder import embed_nodes
+
+    storage.delete_synthetic_nodes()
+
+    logger.info("Hydrating graph from storage...")
+    graph = storage.load_graph()
+    num_communities = process_communities(graph)
+    logger.info("Communities: %d", num_communities)
+
+    num_processes = process_processes(graph)
+    logger.info("Processes: %d", num_processes)
+
+    num_dead = process_dead_code(graph)
+    logger.info("Dead code: %d", num_dead)
+
+    new_nodes = (
+        list(graph.get_nodes_by_label(NodeLabel.COMMUNITY))
+        + list(graph.get_nodes_by_label(NodeLabel.PROCESS))
+    )
+    new_rels = (
+        list(graph.get_relationships_by_type(RelType.MEMBER_OF))
+        + list(graph.get_relationships_by_type(RelType.STEP_IN_PROCESS))
+    )
+    if new_nodes:
+        storage.add_nodes(new_nodes)
+    if new_rels:
+        storage.add_relationships(new_rels)
+
+    dead_ids = {n.id for n in graph.iter_nodes() if n.is_dead}
+    alive_ids = {n.id for n in graph.iter_nodes() if not n.is_dead}
+    storage.update_dead_flags(dead_ids, alive_ids)
+
+    if run_coupling:
+        storage.remove_relationships_by_type(RelType.COUPLED_WITH)
+        num_coupled = process_coupling(graph, repo_path)
+        coupled_rels = list(graph.get_relationships_by_type(RelType.COUPLED_WITH))
+        if coupled_rels:
+            storage.add_relationships(coupled_rels)
+        logger.info("Coupling: %d pairs", num_coupled)
+
+    dirty_node_ids = _compute_dirty_node_ids(graph, dirty_files)
+    if dirty_node_ids:
+        logger.info("Re-embedding %d nodes...", len(dirty_node_ids))
+        try:
+            embeddings = embed_nodes(graph, dirty_node_ids)
+            if embeddings:
+                storage.upsert_embeddings(embeddings)
+        except Exception:
+            logger.warning("Incremental embedding failed", exc_info=True)
+
+    storage.rebuild_fts_indexes()
+
+    logger.info("Incremental global phases complete.")
+
 
 def run_pipeline(
     repo_path: Path,
@@ -209,6 +321,12 @@ def reindex_files(
     KnowledgeGraph
         The partial in-memory graph containing only the reindexed files.
     """
+    # 1. Stash inbound cross-file edges before deleting nodes.
+    stashed: list[GraphRelationship] = []
+    for entry in file_entries:
+        stashed.extend(storage.get_inbound_cross_file_edges(entry.path))
+
+    # 2. Delete old nodes and rebuild.
     for entry in file_entries:
         storage.remove_nodes_by_file(entry.path)
 
@@ -223,6 +341,19 @@ def reindex_files(
 
     storage.add_nodes(list(graph.iter_nodes()))
     storage.add_relationships(list(graph.iter_relationships()))
+
+    # 3. Restore valid stashed edges that were not regenerated by the fresh
+    #    parse (avoids duplicates when both endpoints are in the dirty set).
+    fresh_edge_keys = {
+        (r.source, r.target, r.type) for r in graph.iter_relationships()
+    }
+    valid = [e for e in stashed
+             if (e.source, e.target, e.type) not in fresh_edge_keys
+             and storage.get_node(e.source) is not None
+             and storage.get_node(e.target) is not None]
+    if valid:
+        storage.add_relationships(valid)
+
     storage.rebuild_fts_indexes()
 
     return graph
